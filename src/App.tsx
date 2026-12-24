@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BackTop, Button, Card, Cursor, Divider, Drawer, Footer, Form, FormItem, Icon,
   Image, Input, Loading, Modal, Notification, Progress, Radio, Select, Tabs, Tag, Time,
@@ -12,8 +12,15 @@ import type { NetworkLatency } from './api';
 import type { LiveState, NodeInfo, PublicSettings } from './types';
 import { saveAuthToken } from './auth';
 import { useNativePasswordLogin } from './hooks/useNativePasswordLogin';
+import { passkeyLogin } from './connect';
+import { loginWithPasskey } from './utils/nativePasskey';
 import { normalizeOTP, validOTP } from './utils/otpInput';
-import { formatTrafficGB } from './utils/trafficDisplay';
+import {
+  formatTraffic,
+  resolveAggregateTrafficUnit,
+  trafficUnitFromLimitBytes,
+  type TrafficUnit,
+} from './utils/trafficDisplay';
 
 function formatLoginError(error: string): string {
   if (!error) return '';
@@ -52,9 +59,6 @@ type ViewMode = 'grid' | 'list';
 type Appearance = 'light' | 'dark';
 type SortMode = 'name-asc' | 'name-desc' | 'cpu-desc' | 'memory-desc' | 'network-desc';
 type LoginValues = { username?: string; password?: string; twoFactor?: string };
-
-const PASSKEY_REDIRECT_KEY = 'animal-island:passkey-login-redirect';
-const PASSKEY_REDIRECT_MAX_AGE_MS = 60_000;
 
 const REGION_NAMES: Record<string, string> = {
   CN: '中国大陆', HK: '中国香港', MO: '中国澳门', TW: '中国台湾',
@@ -301,13 +305,25 @@ function getGpuStats(node?: NodeInfo, live?: LiveState): GpuStats {
   };
 }
 
-function Metric({ label, used, total, isTraffic }: { label: string; used?: number; total?: number; isTraffic?: boolean }) {
+function Metric({
+  label,
+  used,
+  total,
+  isTraffic,
+  trafficUnit = 'GB',
+}: {
+  label: string;
+  used?: number;
+  total?: number;
+  isTraffic?: boolean;
+  trafficUnit?: TrafficUnit;
+}) {
   const value = percent(used, total);
   const isTrafficMetric = isTraffic || label === '已用' || label === '已用配额';
   const displayValue = label === 'CPU' || label === 'GPU'
     ? `${Math.round(used || 0)}% / ${(total || 100).toFixed(1)}%`
     : isTrafficMetric
-      ? `${formatTrafficGB(used)} / ${formatTrafficGB(total)}`
+      ? `${formatTraffic(used, trafficUnit)} / ${formatTraffic(total, trafficUnit)}`
       : `${formatBytes(used)} / ${formatBytes(total)}`;
   return (
     <div className="node-metric">
@@ -324,6 +340,7 @@ function NodeCard({ node, live, online, latency, networkLatencies = [], showLate
   const displayedLatency = liveLatency(live) ?? latency;
   const gpuStats = getGpuStats(node, live);
   const trafficQuota = getTrafficQuotaInfo(node, live);
+  const trafficUnit = trafficUnitFromLimitBytes(node.traffic_limit);
 
   return (
     <Card className="km-node-card" color={online ? 'default' : 'brown'} pattern={online ? 'app-teal' : 'none'}>
@@ -362,7 +379,7 @@ function NodeCard({ node, live, online, latency, networkLatencies = [], showLate
               </Tag>
             )}
           </div>
-          <Metric label="已用" used={trafficQuota.used} total={trafficQuota.limit} />
+          <Metric label="已用" used={trafficQuota.used} total={trafficQuota.limit} isTraffic trafficUnit={trafficUnit} />
           {trafficQuota.scheduleText && (
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#777', marginTop: 4 }}>
               <span>重置: {trafficQuota.scheduleText}</span>
@@ -373,7 +390,7 @@ function NodeCard({ node, live, online, latency, networkLatencies = [], showLate
       )}
       <div className={`network-grid ${networkLatencies.length ? 'has-network-latency' : ''}`}>
         <div><strong>实时网络</strong><span>下载 {formatSpeed(live?.network?.down)}</span><span>上传 {formatSpeed(live?.network?.up)}</span></div>
-        <div><strong>总流量</strong><span>接收 {formatTrafficGB(live?.network?.totalDown)}</span><span>发送 {formatTrafficGB(live?.network?.totalUp)}</span></div>
+        <div><strong>总流量</strong><span>接收 {formatTraffic(live?.network?.totalDown, trafficUnit)}</span><span>发送 {formatTraffic(live?.network?.totalUp, trafficUnit)}</span></div>
         {networkLatencies.length > 0 && <div className="network-latency-panel"><strong>三网延迟</strong>{networkLatencies.map((item) => <Tag key={item.taskId} size="small" color={item.latency == null ? 'brown' : latencyColor(item.latency)} variant="soft">{item.name} {item.latency == null ? '—' : item.latency} ms</Tag>)}</div>}
       </div>
       <Button type="dashed" size="small" block icon={<Icon name="icon-map" size={18} />} onClick={onDetails}>
@@ -388,6 +405,7 @@ function NodeListRow({ node, live, online, networkLatencies = [], onDetails }: {
 }) {
   const gpuStats = getGpuStats(node, live);
   const trafficQuota = getTrafficQuotaInfo(node, live);
+  const trafficUnit = trafficUnitFromLimitBytes(node.traffic_limit);
   const extraStatsCount = (gpuStats.hasGpu ? 1 : 0) + (gpuStats.hasGpuMem ? 1 : 0);
   const rowClasses = [
     'km-node-row',
@@ -416,7 +434,7 @@ function NodeListRow({ node, live, online, networkLatencies = [], onDetails }: {
       {trafficQuota && (
         <div className="row-stat">
           <span>配额</span>
-          <strong>{trafficQuota.pct}% ({formatTrafficGB(trafficQuota.used)} / {formatTrafficGB(trafficQuota.limit)})</strong>
+          <strong>{trafficQuota.pct}% ({formatTraffic(trafficQuota.used, trafficUnit)} / {formatTraffic(trafficQuota.limit, trafficUnit)})</strong>
           {trafficQuota.badgeText && <small style={{ fontSize: 10, color: '#2b7de9', display: 'block' }}>⟳ {trafficQuota.badgeText}</small>}
         </div>
       )}
@@ -456,9 +474,25 @@ export default function App() {
   const [drawer, setDrawer] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginUsername, setLoginUsername] = useState('');
+  const [passkeyUsername, setPasskeyUsername] = useState('');
+  const [passkeyEnabled, setPasskeyEnabled] = useState<boolean | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState('');
+  const pendingPasskey = useRef<AbortController | null>(null);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [loginTab, setLoginTab] = useState<string>('password');
   const [session, setSession] = useState<{ loggedIn: boolean; username: string }>({ loggedIn: false, username: '' });
+
+  useEffect(() => () => pendingPasskey.current?.abort(), []);
+
+  useEffect(() => {
+    if (!loginOpen) return;
+    const abort = new AbortController();
+    passkeyLogin.getPasskeyStatus({}, { signal: abort.signal })
+      .then(({ enabled }) => { if (!abort.signal.aborted) setPasskeyEnabled(enabled); })
+      .catch(() => { if (!abort.signal.aborted) setPasskeyEnabled(false); });
+    return () => abort.abort();
+  }, [loginOpen]);
 
   const login = useNativePasswordLogin(async () => {
     setSession({ loggedIn: true, username: loginUsername || '岛民' });
@@ -576,6 +610,11 @@ export default function App() {
   const averageCpu = liveValues.length ? liveValues.reduce((sum, state) => sum + (state.cpu?.usage || 0), 0) / liveValues.length : 0;
   const totalDown = liveValues.reduce((sum, state) => sum + (state.network?.totalDown || 0), 0);
   const totalUp = liveValues.reduce((sum, state) => sum + (state.network?.totalUp || 0), 0);
+  const onlineTrafficUnit = resolveAggregateTrafficUnit(
+    nodes
+      .filter((node) => (demo ? Boolean(live[node.uuid]) : online.includes(node.uuid)))
+      .map((node) => node.traffic_limit),
+  );
   const speedDown = liveValues.reduce((sum, state) => sum + (state.network?.down || 0), 0);
   const speedUp = liveValues.reduce((sum, state) => sum + (state.network?.up || 0), 0);
   const current = selected ? live[selected.uuid] : undefined;
@@ -596,41 +635,6 @@ export default function App() {
   useEffect(() => {
     document.title = brandTitle;
   }, [brandTitle]);
-
-  useEffect(() => {
-    const markPasskeyLogin = (event: MouseEvent) => {
-      const target = event.target;
-      if (!(target instanceof Element) || !target.closest('.km-passkey-login')) return;
-      try {
-        sessionStorage.setItem(PASSKEY_REDIRECT_KEY, String(Date.now()));
-      } catch {
-        // Storage may be unavailable in privacy-restricted browser contexts.
-      }
-    };
-    document.addEventListener('click', markPasskeyLogin, true);
-    return () => document.removeEventListener('click', markPasskeyLogin, true);
-  }, []);
-
-  useEffect(() => {
-    if (loading) return;
-    let shouldRedirect = false;
-    try {
-      const markedAt = Number(sessionStorage.getItem(PASSKEY_REDIRECT_KEY));
-      if (Number.isFinite(markedAt) && Date.now() - markedAt <= PASSKEY_REDIRECT_MAX_AGE_MS) {
-        shouldRedirect = true;
-      }
-      if (shouldRedirect) sessionStorage.removeItem(PASSKEY_REDIRECT_KEY);
-    } catch {
-      return;
-    }
-    if (!shouldRedirect) return;
-    void loadSession().then((sess) => {
-      if (sess.loggedIn && !window.location.pathname.startsWith('/admin')) {
-        setSession(sess);
-        window.location.assign('/admin/dashboard');
-      }
-    });
-  }, [loading]);
 
   const isOtp = login.format.alphanumeric ||
     login.provider.includes('email') ||
@@ -673,22 +677,30 @@ export default function App() {
     setLoginOpen(true);
   };
 
-  const triggerPasskeyLogin = () => {
+  const triggerPasskeyLogin = async () => {
+    if (pendingPasskey.current || login.busy) return;
+    const abort = new AbortController();
+    pendingPasskey.current = abort;
+    setPasskeyBusy(true);
+    setPasskeyError('');
     try {
-      sessionStorage.setItem(PASSKEY_REDIRECT_KEY, String(Date.now()));
-    } catch {
-      // Storage may be unavailable in privacy-restricted browser contexts.
-    }
-    const pluginBtn = document.querySelector<HTMLButtonElement>(
-      '.km-login-form button.km-passkey-login:not(.animal-passkey-trigger)'
-    );
-    if (pluginBtn) {
-      pluginBtn.click();
-    } else {
-      Notification.info({
-        message: '通行密钥验证',
-        description: '请通过操作系统的安全密钥提示（Windows Hello / Touch ID）进行身份验证。',
-      });
+      await loginWithPasskey(passkeyUsername.trim(), abort.signal);
+      if (abort.signal.aborted) return;
+      const sess = await loadSession();
+      setSession(sess);
+      setLoginOpen(false);
+      Notification.success({ message: '欢迎回来，岛民', description: '通行密钥验证成功，正在前往管理后台。' });
+      window.setTimeout(() => {
+        window.location.assign('/admin/dashboard');
+      }, 300);
+    } catch (error) {
+      if (!abort.signal.aborted) {
+        const msg = error instanceof Error ? error.message : '通行密钥登录失败';
+        setPasskeyError(msg);
+      }
+    } finally {
+      pendingPasskey.current = null;
+      if (!abort.signal.aborted) setPasskeyBusy(false);
     }
   };
 
@@ -773,7 +785,7 @@ export default function App() {
                 <Card color="app-orange" pattern="app-orange"><Image className="summary-item-icon" src={item351} alt="" width={40} height={40} color="app-orange" preview={false} /><div><span>服务器</span><strong>{onlineCount} / {nodes.length}</strong></div></Card>
                 <Card color="app-teal" pattern="app-teal"><Image className="summary-item-icon" src={item477} alt="" width={40} height={40} color="app-teal" preview={false} /><div><span>平均 CPU 使用率</span><strong>{formatPercent(averageCpu)}</strong></div></Card>
                 <Card color="app-blue" pattern="app-blue"><Icon name="icon-miles" size={34} /><div className="summary-network"><span>实时网络速率</span><strong><i>↓ 下行</i><b>{formatSpeed(speedDown)}</b></strong><strong><i>↑ 上行</i><b>{formatSpeed(speedUp)}</b></strong></div></Card>
-                <Card color="app-pink" pattern="app-pink"><Icon name="icon-critterpedia" size={34} /><div className="summary-network"><span>累计流量</span><strong><i>↓ 下行</i><b>{formatTrafficGB(totalDown)}</b></strong><strong><i>↑ 上行</i><b>{formatTrafficGB(totalUp)}</b></strong></div></Card>
+                <Card color="app-pink" pattern="app-pink"><Icon name="icon-critterpedia" size={34} /><div className="summary-network"><span>累计流量</span><strong><i>↓ 下行</i><b>{formatTraffic(totalDown, onlineTrafficUnit)}</b></strong><strong><i>↑ 上行</i><b>{formatTraffic(totalUp, onlineTrafficUnit)}</b></strong></div></Card>
               </div>
             </section>
           )}
@@ -883,7 +895,7 @@ export default function App() {
                       <strong style={{ fontSize: 13, color: '#433d3c' }}>流量配额 ({q.mode === 'sum' ? '求和' : '取最大'})</strong>
                       {q.badgeText && <Tag color="app-blue" size="small" variant="soft">⟳ {q.badgeText}</Tag>}
                     </div>
-                    <Metric label="已用配额" used={q.used} total={q.limit} />
+                    <Metric label="已用配额" used={q.used} total={q.limit} isTraffic trafficUnit={trafficUnitFromLimitBytes(selected.traffic_limit)} />
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12, color: '#666', marginTop: 6 }}>
                       {q.scheduleText && <div>重置周期：{q.scheduleText}</div>}
                       {q.nextReset && (
@@ -1048,15 +1060,32 @@ export default function App() {
                     <p className="login-method-text">
                       支持使用 Windows Hello、Touch ID、Face ID 或 FIDO2 安全硬件密钥直接登岛，免去输入密码。
                     </p>
-                    <button
-                      type="button"
-                      className="km-passkey-login animal-passkey-trigger"
-                      onClick={triggerPasskeyLogin}
-                      disabled={login.busy}
-                    >
-                      <span className="passkey-btn-leaf">🍃</span>
-                      <span>通过通行密钥登录</span>
-                    </button>
+                    {passkeyEnabled === false ? (
+                      <div className="login-error" role="alert">当前站点或访问域名未启用通行密钥登录。</div>
+                    ) : (
+                      <>
+                        <div style={{ width: '100%', marginBottom: 12 }}>
+                          <Input
+                            autoComplete="username"
+                            placeholder="用户名（留空可使用可发现通行密钥）"
+                            value={passkeyUsername}
+                            onChange={(e) => setPasskeyUsername(e.target.value)}
+                            shadow
+                            disabled={passkeyBusy || login.busy}
+                          />
+                        </div>
+                        {passkeyError && <div className="login-error" role="alert">{passkeyError}</div>}
+                        <button
+                          type="button"
+                          className="km-passkey-login animal-passkey-trigger"
+                          onClick={() => void triggerPasskeyLogin()}
+                          disabled={passkeyBusy || login.busy}
+                        >
+                          <span className="passkey-btn-leaf">🍃</span>
+                          <span>{passkeyBusy ? '正在验证通行密钥…' : '通过通行密钥登录'}</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 ),
               },

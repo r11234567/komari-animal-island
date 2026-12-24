@@ -3,6 +3,7 @@ import { createConnectTransport } from '@connectrpc/connect-web';
 import { BrowserService } from '@komari/proto/komari/browser/v1/browser_pb';
 import { MetricsService } from '@komari/proto/komari/metrics/v1/metrics_pb';
 import { PasswordLoginService } from '@komari/proto/komari/credential/v1/credential_pb';
+import { PasskeyLoginService } from '@komari/proto/komari/credential/v1/passkey_pb';
 import { getStoredAuthToken, isJwtValid } from './auth';
 
 // Komari 的公开大屏走 Connect：BrowserService 提供站点信息、节点列表与状态推送，
@@ -33,4 +34,5 @@ const loginTransport = createConnectTransport({
 });
 
 export const passwordLogin = createClient(PasswordLoginService, loginTransport);
+export const passkeyLogin = createClient(PasskeyLoginService, loginTransport);
 
